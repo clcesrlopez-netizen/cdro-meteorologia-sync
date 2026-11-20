@@ -1,0 +1,128 @@
+name: CDRO - Validar A850 addXPI (manual)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cdro-a850-vpn
+  cancel-in-progress: false
+
+jobs:
+  validar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Instalar cliente WireGuard
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq wireguard-tools
+
+      - name: Conectar a la VPN privada CDRO
+        shell: bash
+        env:
+          CDRO_WG_CONF: ${{ secrets.CDRO_WG_CONF }}
+        run: |
+          set -euo pipefail
+          test -n "${CDRO_WG_CONF:-}" || { echo 'Falta CDRO_WG_CONF'; exit 1; }
+          sudo install -d -m 700 /etc/wireguard
+          printf '%s\n' "$CDRO_WG_CONF" | sed 's/\r$//' | sudo tee /etc/wireguard/cdro.conf >/dev/null
+          sudo chmod 600 /etc/wireguard/cdro.conf
+          unset CDRO_WG_CONF
+          if sudo grep -Eiq '^[[:space:]]*(PreUp|PostUp|PreDown|PostDown)[[:space:]]*=' /etc/wireguard/cdro.conf; then
+            echo 'Perfil con hooks: prueba cancelada por seguridad.'
+            exit 1
+          fi
+          sudo sed -i '/^[[:space:]]*DNS[[:space:]]*=/d' /etc/wireguard/cdro.conf
+          sudo wg-quick up cdro
+          echo 'VPN conectada.'
+
+      - name: Verificar certificado y autenticar consulta SELECT (SOLO LECTURA)
+        shell: bash
+        env:
+          CDRO_A850_USER: ${{ secrets.CDRO_A850_USER }}
+          CDRO_A850_PASSWORD: ${{ secrets.CDRO_A850_PASSWORD }}
+          CDRO_A850_CERT_SHA256: ${{ secrets.CDRO_A850_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, ssl, socket, hashlib, hmac, http.client, base64, gzip, zlib
+          import xml.etree.ElementTree as ET
+
+          host = '192.168.5.251'
+          user = os.getenv('CDRO_A850_USER', '')
+          password = os.getenv('CDRO_A850_PASSWORD', '')
+          expected = os.getenv('CDRO_A850_CERT_SHA256', '').strip().lower().replace(':', '')
+          if not user or not password:
+              raise SystemExit('Faltan secretos CDRO_A850_USER o CDRO_A850_PASSWORD.')
+          if len(expected) != 64 or any(ch not in '0123456789abcdef' for ch in expected):
+              raise SystemExit('Falta o es inválida la huella CDRO_A850_CERT_SHA256.')
+
+          # Certificado autofirmado: no se usa confianza de CA, sino pinning SHA-256
+          # de un certificado confirmado PREVIAMENTE desde la VPN autorizada.
+          ctx = ssl._create_unverified_context()
+          conn = http.client.HTTPSConnection(host, 443, context=ctx, timeout=35)
+          try:
+              conn.connect()
+              cert = conn.sock.getpeercert(binary_form=True)
+              actual = hashlib.sha256(cert).hexdigest()
+              if not hmac.compare_digest(actual, expected):
+                  raise SystemExit('CERTIFICADO A850 DISTINTO: abortado ANTES de enviar credenciales.')
+              print('Certificado A850: huella SHA-256 coincide.')
+              print('Conexión TLS privada: confirmada.')
+
+              body = (b'<?xml version="1.0" encoding="UTF-8"?>'
+                      b'<requests><requests_info version="3.7" host_id="450208"/>'
+                      b'<request><request_info id="1" command="select"/></request></requests>')
+              authorization = base64.b64encode((user + ':' + password).encode('utf-8')).decode('ascii')
+              conn.request('POST', '/cgi-bin/addXPI', body=body, headers={
+                  'Authorization': 'Basic ' + authorization,
+                  'Content-Type': 'application/xml',
+                  'Accept': 'application/xml',
+                  'Accept-Encoding': 'identity',
+              })
+              response = conn.getresponse()
+              raw = response.read(5_000_001)
+              if len(raw) > 5_000_000:
+                  raise SystemExit('Respuesta demasiado grande; prueba detenida.')
+              if response.status != 200:
+                  raise SystemExit(f'A850 HTTP {response.status}; revisar autenticación o permisos.')
+              if response.getheader('Content-Encoding', '').lower() == 'gzip':
+                  decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                  raw = decoder.decompress(raw, 5_000_001)
+                  if len(raw) > 5_000_000 or not decoder.eof:
+                      raise SystemExit('Respuesta comprimida inválida o demasiado grande.')
+              if b'<!DOCTYPE' in raw.upper() or b'<!ENTITY' in raw.upper():
+                  raise SystemExit('XML no permitido.')
+              root = ET.fromstring(raw)
+              info = root.find('.//responses_info')
+              gateway_id = info.get('host_id') if info is not None else ''
+              if gateway_id != '450208':
+                  raise SystemExit('El identificador del gateway no coincide: prueba detenida.')
+              for el in root.iter('response_info'):
+                  result = el.get('result', '')
+                  if result and result.lower() not in ('ok', 'success'):
+                      raise SystemExit(f'SELECT no aceptado por el A850: {result}')
+              rtus = sum(1 for el in root.iter('rtu'))
+              sensors = sum(1 for el in root.iter('sensor'))
+              print('A850 HTTPS addXPI: 200 OK, autenticación aceptada.')
+              print(f'Gateway: 450208 | RTU: {rtus} | sensores: {sensors}')
+              if rtus == 0 or sensors == 0:
+                  raise SystemExit('SELECT respondió sin lista de RTU/sensores: revisar antes de sincronizar.')
+              print('PRUEBA DE SOLO LECTURA COMPLETADA. No se modificó MySQL ni el A850.')
+          except (OSError, ET.ParseError) as exc:
+              raise SystemExit(f'Fallo en conexión o XML: {type(exc).__name__}') from None
+          finally:
+              conn.close()
+          PY
+
+      - name: Desconectar WireGuard y borrar perfil temporal
+        if: always()
+        shell: bash
+        run: |
+          sudo wg-quick down cdro 2>/dev/null || true
+          sudo rm -f /etc/wireguard/cdro.conf
