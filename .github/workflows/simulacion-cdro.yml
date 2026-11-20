@@ -1,0 +1,72 @@
+name: CDRO - Simulacion A850 a MySQL (MANUAL)
+
+on:
+  workflow_dispatch:
+    inputs:
+      periodo:
+        description: Periodo que se verificara SIN escribir
+        required: true
+        type: choice
+        default: historico-2025
+        options:
+          - historico-2025
+          - reciente
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cdro-a850-vpn
+  cancel-in-progress: false
+
+jobs:
+  simulacion:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - name: Obtener scripts del repositorio
+        uses: actions/checkout@v4
+
+      - name: Preparar WireGuard
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq wireguard-tools
+
+      - name: Conectar VPN CDRO
+        env:
+          CDRO_WG_CONF: ${{ secrets.CDRO_WG_CONF }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "${CDRO_WG_CONF:-}" || { echo 'Falta CDRO_WG_CONF'; exit 1; }
+          sudo install -d -m 700 /etc/wireguard
+          printf '%s\n' "$CDRO_WG_CONF" | sed 's/\r$//' | sudo tee /etc/wireguard/cdro.conf >/dev/null
+          sudo chmod 600 /etc/wireguard/cdro.conf
+          unset CDRO_WG_CONF
+          if sudo grep -Eiq '^[[:space:]]*(PreUp|PostUp|PreDown|PostDown)[[:space:]]*=' /etc/wireguard/cdro.conf; then
+            echo 'Perfil WireGuard con hooks: flujo cancelado.'; exit 1
+          fi
+          sudo sed -i '/^[[:space:]]*DNS[[:space:]]*=/d' /etc/wireguard/cdro.conf
+          sudo wg-quick up cdro
+          echo 'VPN iniciada.'
+
+      - name: Consulta A850 y simulacion API (SIN escritura)
+        shell: bash
+        env:
+          CDRO_A850_USER: ${{ secrets.CDRO_A850_USER }}
+          CDRO_A850_PASSWORD: ${{ secrets.CDRO_A850_PASSWORD }}
+          CDRO_A850_CERT_SHA256: ${{ secrets.CDRO_A850_CERT_SHA256 }}
+          CDRO_METEO_INGEST_SECRET: ${{ secrets.CDRO_METEO_INGEST_SECRET }}
+          PERIODO: ${{ inputs.periodo }}
+        run: |
+          set -euo pipefail
+          python3 scripts/CDRO_GitHub_simulacion.py --periodo "$PERIODO" --station all
+
+      - name: Desconectar VPN y eliminar configuracion
+        if: always()
+        shell: bash
+        run: |
+          sudo wg-quick down cdro 2>/dev/null || true
+          sudo rm -f /etc/wireguard/cdro.conf
