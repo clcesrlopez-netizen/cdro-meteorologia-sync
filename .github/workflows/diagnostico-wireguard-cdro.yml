@@ -1,0 +1,64 @@
+name: CDRO - Diagnostico WireGuard (manual)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cdro-vpn-diagnostico
+  cancel-in-progress: false
+
+jobs:
+  comprobar-vpn:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Instalar WireGuard
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq wireguard-tools
+
+      - name: Levantar VPN y verificar puerto 443 del A850 (sin autenticacion)
+        env:
+          CDRO_WG_CONF: ${{ secrets.CDRO_WG_CONF }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${CDRO_WG_CONF:-}" ]]; then
+            echo "Falta el secreto CDRO_WG_CONF; no se inicio ninguna VPN."
+            exit 1
+          fi
+          sudo install -d -m 700 /etc/wireguard
+          printf '%s\n' "$CDRO_WG_CONF" | sed 's/\r$//' | sudo tee /etc/wireguard/cdro.conf >/dev/null
+          sudo chmod 600 /etc/wireguard/cdro.conf
+          unset CDRO_WG_CONF
+
+          # No ejecutar scripts externos desde el perfil WireGuard.
+          if sudo grep -Eiq '^[[:space:]]*(PreUp|PostUp|PreDown|PostDown)[[:space:]]*=' /etc/wireguard/cdro.conf; then
+            echo "El perfil contiene hooks: se detiene la prueba sin ejecutarlos."
+            exit 1
+          fi
+
+          # Se prueba un destino IP, sin necesitar ni alterar los DNS del runner.
+          sudo sed -i '/^[[:space:]]*DNS[[:space:]]*=/d' /etc/wireguard/cdro.conf
+          sudo wg-quick up cdro
+          echo "VPN iniciada. Verificando ruta y conexion TCP del gateway..."
+          ip route get 192.168.5.251
+          python3 - <<'PY'
+          import socket
+          try:
+              with socket.create_connection(('192.168.5.251', 443), timeout=8):
+                  print('CDRO A850 TCP 443: CONEXION EXITOSA')
+          except OSError as exc:
+              print(f'CDRO A850 TCP 443: SIN CONEXION ({type(exc).__name__})')
+              raise SystemExit(1)
+          PY
+
+      - name: Desconectar VPN y borrar perfil temporal
+        if: always()
+        shell: bash
+        run: |
+          sudo wg-quick down cdro 2>/dev/null || true
+          sudo rm -f /etc/wireguard/cdro.conf
