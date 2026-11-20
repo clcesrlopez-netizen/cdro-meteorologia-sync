@@ -1,0 +1,27 @@
+
+name: CDRO - Diagnostico GitHub Actions
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diagnostico:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Verificar Python
+        run: |
+          python3 --version
+          echo "GitHub Actions funcionando"
+
+      - name: Probar API de WordPress
+        run: |
+          curl --fail --show-error --silent \
+            --max-time 20 \
+            --output /dev/null \
+            --write-out "WordPress HTTP: %{http_code}\n" \
+            https://clima.asociacioncdro.org.gt/wp-json/
