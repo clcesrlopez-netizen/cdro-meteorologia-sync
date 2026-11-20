@@ -1,0 +1,89 @@
+name: CDRO - Sincronizacion A850 (controlada)
+
+on:
+  workflow_dispatch:
+    inputs:
+      modo:
+        description: Simulacion o insercion real en MySQL
+        required: true
+        type: choice
+        default: dry_run
+        options:
+          - dry_run
+          - commit
+      periodo:
+        description: Ventana de lectura
+        required: true
+        type: choice
+        default: reciente
+        options:
+          - reciente
+          - historico-2025
+  # Una ejecución por hora, minuto 17 UTC. Para 15 minutos: 7,22,37,52 * * * *
+  # NO escribe hasta activar la variable CDRO_SYNC_ENABLED=true.
+  schedule:
+    - cron: '17 * * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cdro-a850-vpn
+  cancel-in-progress: false
+
+jobs:
+  sincronizacion:
+    if: ${{ github.event_name != 'schedule' || vars.CDRO_SYNC_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    env:
+      CDRO_MODO: ${{ github.event_name == 'schedule' && 'commit' || inputs.modo }}
+      CDRO_PERIODO: ${{ github.event_name == 'schedule' && 'reciente' || inputs.periodo }}
+    steps:
+      - name: Obtener scripts sin persistir credenciales Git
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Instalar WireGuard
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq wireguard-tools
+
+      - name: Levantar VPN CDRO
+        env:
+          CDRO_WG_CONF: ${{ secrets.CDRO_WG_CONF }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "${CDRO_WG_CONF:-}" || { echo 'Falta secreto CDRO_WG_CONF'; exit 1; }
+          sudo install -d -m 700 /etc/wireguard
+          printf '%s\n' "$CDRO_WG_CONF" | sed 's/\r$//' | sudo tee /etc/wireguard/cdro.conf > /dev/null
+          sudo chmod 600 /etc/wireguard/cdro.conf
+          unset CDRO_WG_CONF
+          if sudo grep -Eiq '^[[:space:]]*(PreUp|PostUp|PreDown|PostDown)[[:space:]]*=' /etc/wireguard/cdro.conf; then
+            echo 'El perfil VPN contiene hooks no permitidos; deteniendo.'; exit 1
+          fi
+          sudo sed -i '/^[[:space:]]*DNS[[:space:]]*=/d' /etc/wireguard/cdro.conf
+          sudo wg-quick up cdro
+          echo 'VPN CDRO iniciada'
+
+      - name: Consultar A850 y verificar o insertar en WordPress
+        shell: bash
+        env:
+          CDRO_A850_USER: ${{ secrets.CDRO_A850_USER }}
+          CDRO_A850_PASSWORD: ${{ secrets.CDRO_A850_PASSWORD }}
+          CDRO_A850_CERT_SHA256: ${{ secrets.CDRO_A850_CERT_SHA256 }}
+          CDRO_METEO_INGEST_SECRET: ${{ secrets.CDRO_METEO_INGEST_SECRET }}
+        run: |
+          set -euo pipefail
+          python3 scripts/CDRO_GitHub_sincronizar.py --modo "$CDRO_MODO" --periodo "$CDRO_PERIODO" --horas 48
+
+      - name: Cerrar VPN y borrar configuracion
+        if: always()
+        shell: bash
+        run: |
+          sudo wg-quick down cdro 2>/dev/null || true
+          sudo rm -f /etc/wireguard/cdro.conf
